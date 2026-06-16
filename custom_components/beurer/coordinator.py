@@ -5,14 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any, Awaitable, Callable, Dict, Optional, Set
+from typing import Any, Callable, Dict, Optional, Set
 
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 
-from .const import (  # type: ignore
+from .const import (
     DISCONNECT_TIMEOUT,
 )
-from .models import AwsCmdModel, BeurerDevice
+from .models import BeurerDevice, LoginResponse
 
 # Optional import for SignalR client. We guard this to allow tests to run
 # in environments where the SignalR client is not available.
@@ -33,7 +33,9 @@ class BeurerDataUpdateCoordinator:
         self.api_client = api_client
         self.signalr_client = None  # type: Optional[Any]
         self.device_states: Dict[str, Dict[str, Any]] = {}
-        self.entity_callbacks: Dict[str, Set[Callable[[str, Dict[str, Any]], Any]]] = {}
+        self.entity_callbacks: Dict[
+            str, Set[Callable[[str, Dict[str, Any]], None]]
+        ] = {}
         self._token_lock: asyncio.Lock = asyncio.Lock()
 
         # Internal state helpers
@@ -60,12 +62,26 @@ class BeurerDataUpdateCoordinator:
         devices: list[BeurerDevice] = []
         if self.api_client is not None and email and access_token:
             try:
-                devices = await self.api_client.get_devices(
-                    email, access_token, refresh_token
-                )
-            except Exception as err:  # pragma: no cover - defensive
-                _LOGGER.debug("Failed to fetch devices: %s", err)
-                devices = []
+                devices = await self.api_client.get_devices(email, access_token)
+            except Exception as err:
+                if refresh_token and "401" in str(err):
+                    _LOGGER.debug("Device fetch was unauthorized, refreshing token")
+                    try:
+                        access_token = await self._refresh_and_persist_token(
+                            refresh_token
+                        )
+                        devices = await self.api_client.get_devices(email, access_token)
+                    except Exception as refresh_err:
+                        _LOGGER.debug(
+                            "Token refresh after unauthorized fetch failed: %s",
+                            refresh_err,
+                        )
+                        raise ConfigEntryAuthFailed(
+                            "Refresh token expired or invalid."
+                        ) from refresh_err
+                else:
+                    _LOGGER.debug("Failed to fetch devices: %s", err)
+                    devices = []
 
         # Initialize device state cache
         now = time.time()
@@ -80,7 +96,23 @@ class BeurerDataUpdateCoordinator:
                 "last_seen": now,
             }
 
-        # Initialize SignalR client if available
+        await self._async_connect_signalr(access_token)
+
+        self._initialized = True
+
+    async def _async_connect_signalr(self, access_token: str | None) -> None:
+        """Connect the SignalR client with the current access token."""
+        if not access_token:
+            return
+
+        if self.signalr_client is not None:
+            try:
+                await self.signalr_client.async_disconnect()
+            except Exception as err:  # pragma: no cover - defensive
+                _LOGGER.debug("SignalR disconnect before reconnect failed: %s", err)
+            finally:
+                self.signalr_client = None
+
         try:
             from .signalr_client import BeurerSignalRClient
 
@@ -95,8 +127,6 @@ class BeurerDataUpdateCoordinator:
             _LOGGER.warning("SignalR connection failed: %s", err)
             self.signalr_client = None
 
-        self._initialized = True
-
     async def async_shutdown(self) -> None:
         """Cleanup resources and disconnect SignalR client."""
         if self.signalr_client is not None:
@@ -110,7 +140,7 @@ class BeurerDataUpdateCoordinator:
         # Close API client if it provides a close method
         if hasattr(self.api_client, "close"):
             try:
-                await self.api_client.close()  # type: ignore[call-arg]
+                await self.api_client.close()
             except Exception:  # pragma: no cover
                 pass
 
@@ -149,24 +179,7 @@ class BeurerDataUpdateCoordinator:
         # Try to refresh the token
         if refresh_token:
             try:
-                new_tokens = await auth_client.refresh_token(refresh_token)
-                new_access = getattr(new_tokens, "access_token", None)
-                new_refresh = getattr(new_tokens, "refresh_token", None)
-
-                if new_access:
-                    # Update config entry with new tokens
-                    data = dict(getattr(self.entry, "data", {}) or {})
-                    data["access_token"] = new_access
-                    if new_refresh:
-                        data["refresh_token"] = new_refresh
-
-                    await self.hass.config_entries.async_update_entry(
-                        self.entry, data=data
-                    )
-                    self.entry.data.update(data)  # type: ignore[attr-defined]
-
-                    _LOGGER.debug("Token refreshed successfully")
-                    return new_access
+                return await self._refresh_and_persist_token(refresh_token)
             except Exception as err:
                 _LOGGER.debug("Token refresh failed: %s", err)
 
@@ -177,6 +190,29 @@ class BeurerDataUpdateCoordinator:
             email
         )
         raise ConfigEntryAuthFailed("Refresh token expired or invalid.")
+
+    async def _refresh_and_persist_token(self, refresh_token: str) -> str:
+        """Refresh tokens and persist the result to the config entry."""
+        auth_client = getattr(self.api_client, "_auth_client", None)
+        if auth_client is None:
+            raise ConfigEntryAuthFailed("Authentication client is not available.")
+
+        new_tokens = await auth_client.refresh_token(refresh_token)
+        self._persist_tokens(new_tokens)
+        _LOGGER.debug("Token refreshed successfully")
+        return new_tokens.access_token
+
+    def _persist_tokens(self, new_tokens: LoginResponse) -> None:
+        """Persist refreshed tokens in Home Assistant's config entry data."""
+        data = dict(getattr(self.entry, "data", {}) or {})
+        data["access_token"] = new_tokens.access_token
+        data["refresh_token"] = new_tokens.refresh_token or data.get(
+            "refresh_token", ""
+        )
+        data["expires_in"] = new_tokens.expires_in
+        data["token_type"] = new_tokens.token_type
+
+        self.hass.config_entries.async_update_entry(self.entry, data=data)
 
     async def async_refresh_token(self) -> None:
         """Refresh access token in a thread-safe manner."""
@@ -192,39 +228,14 @@ class BeurerDataUpdateCoordinator:
                 return
 
             try:
-                new_tokens = await auth_client.refresh_token(refresh_token)  # type: ignore[call-arg]
+                new_tokens = await auth_client.refresh_token(refresh_token)
             except Exception as err:  # pragma: no cover
                 _LOGGER.debug("Token refresh failed: %s", err)
                 return
 
-            # Update config entry with new tokens
             try:
-                new_access = getattr(new_tokens, "access_token", None)
-                new_refresh = getattr(new_tokens, "refresh_token", None)
-                if not new_access:
-                    new_access = (
-                        new_tokens.get("access_token")
-                        if isinstance(new_tokens, dict)
-                        else None
-                    )
-                if not new_refresh:
-                    new_refresh = (
-                        new_tokens.get("refresh_token")
-                        if isinstance(new_tokens, dict)
-                        else None
-                    )
-
-                updated = dict(data)
-                if new_access:
-                    updated["access_token"] = new_access
-                if new_refresh:
-                    updated["refresh_token"] = new_refresh
-                if updated != data:
-                    await self.hass.config_entries.async_update_entry(
-                        self.entry, data=updated
-                    )  # type: ignore[arg-type]
-                    # Keep in-memory snapshot in sync
-                    self.entry.data.update(updated)  # type: ignore[attr-defined]
+                self._persist_tokens(new_tokens)
+                await self._async_connect_signalr(new_tokens.access_token)
             except Exception as err:  # pragma: no cover
                 _LOGGER.debug("Failed to persist refreshed tokens: %s", err)
 
@@ -255,7 +266,7 @@ class BeurerDataUpdateCoordinator:
                 raise err
 
     async def async_register_entity(
-        self, device_id: str, callback: Callable[[str, Dict[str, Any]], Any]
+        self, device_id: str, callback: Callable[[str, Dict[str, Any]], None]
     ) -> None:
         """Register an entity callback for a device state updates."""
         if device_id not in self.entity_callbacks:
@@ -265,12 +276,12 @@ class BeurerDataUpdateCoordinator:
         # Immediately push current state if available
         if device_id in self.device_states:
             try:
-                await callback(device_id, dict(self.device_states[device_id]))  # type: ignore[arg-type]
+                callback(device_id, dict(self.device_states[device_id]))
             except Exception:  # pragma: no cover
                 pass
 
     async def async_unregister_entity(
-        self, device_id: str, callback: Callable[[str, Dict[str, Any]], Any]
+        self, device_id: str, callback: Callable[[str, Dict[str, Any]], None]
     ) -> None:
         """Unregister a previously registered entity callback."""
         if device_id in self.entity_callbacks:
@@ -300,7 +311,7 @@ class BeurerDataUpdateCoordinator:
         callbacks = list(self.entity_callbacks.get(device_id, set()))
         for cb in callbacks:
             try:
-                cb(device_id, dict(self.device_states[device_id]))  # type: ignore[arg-type]
+                cb(device_id, dict(self.device_states[device_id]))
             except Exception:  # pragma: no cover
                 _LOGGER.debug(
                     "Entity callback raised exception for device %s", device_id
@@ -325,7 +336,7 @@ class BeurerDataUpdateCoordinator:
         callbacks = list(self.entity_callbacks.get(device_id, set()))
         for cb in callbacks:
             try:
-                cb(device_id, dict(self.device_states[device_id]))  # type: ignore[arg-type]
+                cb(device_id, dict(self.device_states[device_id]))
             except Exception:  # pragma: no cover
                 _LOGGER.debug(
                     "Entity callback raised exception on disconnect for device %s",

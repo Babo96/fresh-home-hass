@@ -229,16 +229,14 @@ class BeurerApiClient:
         method: str,
         url: str,
         access_token: str,
-        refresh_token: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Make an authenticated request with automatic token refresh on 401.
+        """Make an authenticated request.
 
         Args:
             method: HTTP method (GET, POST, etc.).
             url: Request URL.
             access_token: Current access token for Bearer authentication.
-            refresh_token: Optional refresh token for token refresh on 401.
             **kwargs: Additional arguments to pass to the request.
 
         Returns:
@@ -255,22 +253,6 @@ class BeurerApiClient:
             async with session.request(
                 method, url, headers=headers, **kwargs
             ) as response:
-                if response.status == 401 and refresh_token:
-                    # Token expired, try to refresh
-                    _LOGGER.debug("Access token expired, attempting refresh")
-                    new_tokens = await self._auth_client.refresh_token(refresh_token)
-                    # Retry with new token
-                    headers["Authorization"] = f"Bearer {new_tokens.access_token}"
-                    async with session.request(
-                        method, url, headers=headers, **kwargs
-                    ) as retry_response:
-                        if retry_response.status != 200:
-                            text = await retry_response.text()
-                            raise BeurerApiClientError(
-                                f"API request failed after token refresh: HTTP {retry_response.status} - {text}"
-                            )
-                        return await retry_response.json()
-
                 if response.status != 200:
                     text = await response.text()
                     raise BeurerApiClientError(
@@ -282,9 +264,7 @@ class BeurerApiClient:
         except aiohttp.ClientError as err:
             raise BeurerApiClientError(f"Connection error: {err}") from err
 
-    async def get_devices(
-        self, email: str, access_token: str, refresh_token: str | None = None
-    ) -> list[BeurerDevice]:
+    async def get_devices(self, email: str, access_token: str) -> list[BeurerDevice]:
         """Get list of devices for a user.
 
         Endpoint: GET /api/users/list?email=<email>
@@ -292,8 +272,6 @@ class BeurerApiClient:
         Args:
             email: User email address.
             access_token: Valid access token for authentication.
-            refresh_token: Optional refresh token for automatic token refresh.
-
         Returns:
             List of BeurerDevice objects.
 
@@ -304,7 +282,7 @@ class BeurerApiClient:
         params = {"email": email}
 
         response_data = await self._make_authenticated_request(
-            "GET", url, access_token, refresh_token, params=params
+            "GET", url, access_token, params=params
         )
 
         devices = []
