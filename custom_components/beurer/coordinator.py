@@ -176,7 +176,9 @@ class BeurerDataUpdateCoordinator:
             return
         if self._reconnect_task is not None and not self._reconnect_task.done():
             return
-        self._reconnect_task = self.hass.async_create_task(self._reconnect_loop())
+        self._reconnect_task = self.entry.async_create_background_task(
+            self.hass, self._reconnect_loop(), "beurer_reconnect"
+        )
 
     async def _reconnect_loop(self) -> None:
         """Reconnect to SignalR with exponential backoff and a fresh token."""

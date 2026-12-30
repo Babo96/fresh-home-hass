@@ -15,5 +15,5 @@
   "iot_class": "cloud_push",
   "issue_tracker": "https://github.com/Babo96/fresh-home-hass/issues",
   "requirements": [],
-  "version": "0.1.11"
+  "version": "0.1.12"
 }
