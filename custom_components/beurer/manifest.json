@@ -1,15 +1,19 @@
 {
   "domain": "beurer",
   "name": "Beurer FreshHome",
-  "version": "0.1.8",
-  "integration_type": "hub",
-  "config_flow": true,
-  "iot_class": "cloud_push",
-  "requirements": [],
-  "dependencies": [],
+  "categories": [
+    "climate.air_purifiers_humidifiers",
+    "sensors.air_quality"
+  ],
   "codeowners": [
     "@Babo96"
   ],
-  "documentation": "https://github.com/Babo96/fresher-home",
-  "issue_tracker": "https://github.com/Babo96/fresher-home/issues"
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/Babo96/fresh-home-hass",
+  "integration_type": "hub",
+  "iot_class": "cloud_push",
+  "issue_tracker": "https://github.com/Babo96/fresh-home-hass/issues",
+  "requirements": [],
+  "version": "0.1.9"
 }

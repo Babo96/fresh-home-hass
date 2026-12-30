@@ -1,6 +1,6 @@
 # Beurer FreshHome Integration for Home Assistant
 
-[![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://hacs.xyz/)
+[![hacs_badge](https://img.shields.io/badge/HACS-Default-41BDF5.svg)](https://github.com/hacs/integration)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 A Home Assistant custom integration for controlling Beurer FreshHome air purifiers via the cloud API.
@@ -65,28 +65,23 @@ The integration exposes the following sensor data from your air purifier:
 
 ## Installation
 
-### Option A: Using HACS Developer Tools
-
-If you mirror this repository to GitHub, you can install via HACS:
+### Option A: HACS
 
 1. Open HACS in your Home Assistant instance
 2. Go to **Integrations**
-3. Click the **⋮** menu and select **Custom repositories**
-4. Add https://github.com/Babo96/fresher-home.git
-5. Set the category to **Integration**
-6. Click **Add**
-7. Find **Beurer FreshHome** in the HACS store and click **Download**
-8. Restart Home Assistant
+3. Search for **Beurer FreshHome** and click **Download**
+4. Restart Home Assistant
+
+> If the integration does not show up in the HACS store yet, you can add it as a custom repository: click the **⋮** menu, select **Custom repositories**, add `https://github.com/Babo96/fresh-home-hass` with category **Integration**, and then install it from the store.
 
 ### Option B: Manual Download
 
 1. Download or clone this repository
 2. Copy the `custom_components/beurer/` folder to your Home Assistant `config/custom_components/` directory
-3. Install the Python dependency: `pip install signalrcore` or add `signalrcore` to your `requirements.txt`
-4. Restart Home Assistant
-5. Add the integration via **Settings** → **Devices & Services** → **Add Integration** → **"Beurer FreshHome"**
+3. Restart Home Assistant
+4. Add the integration via **Settings** → **Devices & Services** → **Add Integration** → **"Beurer FreshHome"**
 
-> **Note:** HACS custom repository installation requires the repository to be hosted on GitHub. If you mirror this repo to GitHub, you can add it via HACS → Custom Repositories with the GitHub URL.
+The integration has no extra Python dependencies; it only uses packages bundled with Home Assistant.
 
 ## Configuration
 
