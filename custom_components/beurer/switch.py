@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import callback
@@ -9,6 +11,8 @@ from homeassistant.core import callback
 from .const import DOMAIN
 from .coordinator import BeurerDataUpdateCoordinator
 from .entity import BeurerEntity
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(hass, entry, async_add_entities):

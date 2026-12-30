@@ -14,7 +14,15 @@ from .coordinator import BeurerDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
-TO_REDACT = {"password", "access_token", "refresh_token"}
+TO_REDACT = {
+    "email",
+    "title",
+    "user",
+    "password",
+    "access_token",
+    "refresh_token",
+}
+
 
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
@@ -24,7 +32,7 @@ async def async_get_config_entry_diagnostics(
 
     diagnostics_data = {
         "entry": async_redact_data(entry.as_dict(), TO_REDACT),
-        "device_states": coordinator.device_states,
+        "device_states": async_redact_data(coordinator.device_states, TO_REDACT),
     }
 
     return diagnostics_data

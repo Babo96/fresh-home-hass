@@ -5,15 +5,19 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-import aiohttp
 import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.data_entry_flow import FlowResult
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
+from .api import BeurerApiClientError, BeurerAuthClient, BeurerAuthError
 from .const import DOMAIN
-from .api import BeurerAuthClient, BeurerApiClientError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -52,15 +56,12 @@ class BeurerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     },
                 )
 
+            except BeurerAuthError as err:
+                _LOGGER.error("Beurer authentication error during login: %s", err)
+                errors["base"] = "invalid_auth"
             except BeurerApiClientError as err:
-                error_str = str(err).lower()
                 _LOGGER.error("Beurer API error during login: %s", err)
-                if "invalid_grant" in error_str:
-                    errors["base"] = "invalid_auth"
-                elif "connection" in error_str:
-                    errors["base"] = "cannot_connect"
-                else:
-                    errors["base"] = "unknown"
+                errors["base"] = "cannot_connect"
             except Exception as err:
                 _LOGGER.exception("Unexpected error during login: %s", err)
                 errors["base"] = "unknown"
@@ -71,8 +72,12 @@ class BeurerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # Show form
         data_schema = vol.Schema(
             {
-                vol.Required(CONF_EMAIL): str,
-                vol.Required(CONF_PASSWORD): str,
+                vol.Required(CONF_EMAIL): TextSelector(
+                    TextSelectorConfig(type=TextSelectorType.EMAIL)
+                ),
+                vol.Required(CONF_PASSWORD): TextSelector(
+                    TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                ),
             }
         )
 
@@ -121,15 +126,12 @@ class BeurerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 await self.hass.config_entries.async_reload(entry.entry_id)
                 return self.async_abort(reason="reauth_successful")
 
+            except BeurerAuthError as err:
+                _LOGGER.error("Beurer authentication error during reauth: %s", err)
+                errors["base"] = "invalid_auth"
             except BeurerApiClientError as err:
-                error_str = str(err).lower()
                 _LOGGER.error("Beurer API error during reauth login: %s", err)
-                if "invalid_grant" in error_str:
-                    errors["base"] = "invalid_auth"
-                elif "connection" in error_str:
-                    errors["base"] = "cannot_connect"
-                else:
-                    errors["base"] = "unknown"
+                errors["base"] = "cannot_connect"
             except Exception as err:
                 _LOGGER.exception("Unexpected error during reauth login: %s", err)
                 errors["base"] = "unknown"
@@ -139,7 +141,9 @@ class BeurerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         data_schema = vol.Schema(
             {
-                vol.Required(CONF_PASSWORD): str,
+                vol.Required(CONF_PASSWORD): TextSelector(
+                    TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                ),
             }
         )
 

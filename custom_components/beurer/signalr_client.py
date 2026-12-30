@@ -17,6 +17,14 @@ _LOGGER = logging.getLogger(__name__)
 RECORD_SEPARATOR = chr(0x1E)
 
 
+def _describe_error(err: Exception) -> str:
+    """Return a log-safe description of an exception (no URLs or secrets)."""
+    status = getattr(err, "status", None)
+    if status is not None:
+        return f"{type(err).__name__} (HTTP {status})"
+    return type(err).__name__
+
+
 class BeurerSignalRClient:
     """Async SignalR client for Beurer FreshHome using raw WebSocket."""
 
@@ -25,23 +33,33 @@ class BeurerSignalRClient:
         access_token: str,
         on_state_callback: Callable[[str, dict[str, Any]], Any] | None,
         on_disconnect_callback: Callable[[str], Any] | None,
+        on_connection_lost: Callable[[], Any] | None = None,
     ) -> None:
         self._access_token = access_token
         self._on_state_callback = on_state_callback
         self._on_disconnect_callback = on_disconnect_callback
+        self._on_connection_lost = on_connection_lost
         self._logger = _LOGGER
 
         self._session: aiohttp.ClientSession | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._connected = False
+        self._closing = False
         self._receive_task: asyncio.Task | None = None
         self._device_last_seen: dict[str, float] = {}
         self._disconnect_timeout = 15
+
+    @property
+    def connected(self) -> bool:
+        """Return True if the WebSocket is connected."""
+        return self._connected
 
     async def async_connect(self) -> None:
         """Connect to SignalR hub."""
         if self._connected:
             return
+
+        self._closing = False
 
         # Build URL with auth token
         hub_url = f"{SIGNALR_URL}?access_token={self._access_token}"
@@ -68,26 +86,46 @@ class BeurerSignalRClient:
             self._receive_task = asyncio.create_task(self._receive_loop())
 
         except Exception as err:
-            self._logger.error("Failed to connect: %s", err)
-            if self._session:
-                await self._session.close()
+            # Do not log the exception message: it can contain the WebSocket
+            # URL including the access token.
+            self._logger.error(
+                "Failed to connect to SignalR hub: %s", _describe_error(err)
+            )
+            await self._close_resources()
+            self._connected = False
             raise
+
+    async def _close_resources(self) -> None:
+        """Close WebSocket and HTTP session."""
+        if self._ws is not None:
+            try:
+                if not self._ws.closed:
+                    await self._ws.close()
+            except Exception:
+                pass
+            self._ws = None
+
+        if self._session is not None:
+            try:
+                if not self._session.closed:
+                    await self._session.close()
+            except Exception:
+                pass
+            self._session = None
 
     async def async_disconnect(self) -> None:
         """Disconnect from hub."""
-        if self._receive_task:
+        self._closing = True
+
+        if self._receive_task and not self._receive_task.done():
             self._receive_task.cancel()
             try:
                 await self._receive_task
             except asyncio.CancelledError:
                 pass
+        self._receive_task = None
 
-        if self._ws:
-            await self._ws.close()
-
-        if self._session:
-            await self._session.close()
-
+        await self._close_resources()
         self._connected = False
 
     async def async_send_command(
@@ -138,9 +176,26 @@ class BeurerSignalRClient:
         except asyncio.CancelledError:
             self._logger.debug("Receive loop cancelled")
         except Exception as err:
-            self._logger.exception("Receive loop error: %s", err)
+            self._logger.error(
+                "Receive loop error: %s", _describe_error(err)
+            )
         finally:
+            was_connected = self._connected
             self._connected = False
+            if was_connected and not self._closing:
+                self._logger.warning("SignalR connection lost")
+                await self._notify_connection_lost()
+
+    async def _notify_connection_lost(self) -> None:
+        """Notify the owner that the connection dropped unexpectedly."""
+        if self._on_connection_lost is None:
+            return
+        try:
+            result = self._on_connection_lost()
+            if asyncio.iscoroutine(result):
+                await result
+        except Exception:
+            self._logger.exception("Error in connection lost callback")
 
     async def _handle_message(self, data: str) -> None:
         """Handle incoming SignalR message."""

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from homeassistant.components.select import SelectEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import callback
@@ -9,6 +11,8 @@ from homeassistant.core import callback
 from .const import DOMAIN
 from .coordinator import BeurerDataUpdateCoordinator
 from .entity import BeurerEntity
+
+_LOGGER = logging.getLogger(__name__)
 
 # Mode options and values
 MODE_OPTIONS = ["manual", "auto", "sleep", "turbo"]

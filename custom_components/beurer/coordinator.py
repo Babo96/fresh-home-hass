@@ -5,18 +5,30 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any, Callable, Dict, Optional, Set
+from typing import Any, Callable, Dict, Set
 
-from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
-
-from .const import (
-    DISCONNECT_TIMEOUT,
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    HomeAssistantError,
 )
+
+from .api import BeurerApiClientError, BeurerAuthError
+from .const import DISCONNECT_TIMEOUT
 from .models import BeurerDevice, LoginResponse
 
-# Optional import for SignalR client. We guard this to allow tests to run
-# in environments where the SignalR client is not available.
 _LOGGER = logging.getLogger(__name__)
+
+RECONNECT_INITIAL_DELAY = 5
+RECONNECT_MAX_DELAY = 300
+
+
+def _describe_error(err: Exception) -> str:
+    """Return a log-safe description of an exception (no URLs or secrets)."""
+    status = getattr(err, "status", None)
+    if status is not None:
+        return f"{type(err).__name__} (HTTP {status})"
+    return type(err).__name__
 
 
 class BeurerDataUpdateCoordinator:
@@ -24,7 +36,8 @@ class BeurerDataUpdateCoordinator:
 
     This class keeps a local cache of device states and notifies registered
     entity callbacks when updates arrive. It also handles token refresh with a
-    per-coordinator asyncio.Lock to avoid race conditions.
+    per-coordinator asyncio.Lock to avoid race conditions and reconnects to
+    the SignalR hub with exponential backoff.
     """
 
     def __init__(self, hass, entry, api_client) -> None:
@@ -37,56 +50,65 @@ class BeurerDataUpdateCoordinator:
             str, Set[Callable[[str, Dict[str, Any]], None]]
         ] = {}
         self._token_lock: asyncio.Lock = asyncio.Lock()
+        self._reconnect_task: asyncio.Task | None = None
+        self._stopping = False
 
         # Internal state helpers
         self._initialized = False
 
     async def async_setup(self) -> None:
-        """Initialize coordinator: fetch devices and start SignalR if available."""
-        email = None
-        access_token = None
-        refresh_token = None
+        """Initialize coordinator: fetch devices and start SignalR."""
+        self._stopping = False
 
-        # Entry data is expected to carry credentials. Be defensive here.
         data = getattr(self.entry, "data", {}) or {}
         email = data.get("email")
         access_token = data.get("access_token") or data.get("token")
         refresh_token = data.get("refresh_token")
 
+        if not email:
+            raise ConfigEntryAuthFailed("Missing account e-mail in config entry.")
+
         # Validate and refresh token if needed before making API calls
         access_token = await self._ensure_valid_token(
             email, access_token, refresh_token
         )
+        if not access_token:
+            raise ConfigEntryAuthFailed("Unable to obtain a valid access token.")
 
-        # Load devices from API if possible
-        devices: list[BeurerDevice] = []
-        if self.api_client is not None and email and access_token:
+        if self.api_client is None:
+            raise ConfigEntryNotReady("Beurer API client is not available")
+
+        # Load devices from API. Authentication problems require reauth,
+        # everything else is treated as a temporary outage so Home Assistant
+        # retries setup later.
+        devices: list[BeurerDevice]
+        try:
+            devices = await self.api_client.get_devices(email, access_token)
+        except BeurerAuthError as err:
+            if not refresh_token:
+                raise ConfigEntryAuthFailed(
+                    "Refresh token expired or invalid."
+                ) from err
+            _LOGGER.debug("Device fetch was unauthorized, refreshing token")
+            access_token = await self._async_refresh_access_token(refresh_token)
             try:
                 devices = await self.api_client.get_devices(email, access_token)
-            except Exception as err:
-                if refresh_token and "401" in str(err):
-                    _LOGGER.debug("Device fetch was unauthorized, refreshing token")
-                    try:
-                        access_token = await self._refresh_and_persist_token(
-                            refresh_token
-                        )
-                        devices = await self.api_client.get_devices(email, access_token)
-                    except Exception as refresh_err:
-                        _LOGGER.debug(
-                            "Token refresh after unauthorized fetch failed: %s",
-                            refresh_err,
-                        )
-                        raise ConfigEntryAuthFailed(
-                            "Refresh token expired or invalid."
-                        ) from refresh_err
-                else:
-                    _LOGGER.debug("Failed to fetch devices: %s", err)
-                    devices = []
+            except BeurerAuthError as retry_err:
+                raise ConfigEntryAuthFailed(
+                    "Refresh token expired or invalid."
+                ) from retry_err
+            except BeurerApiClientError as retry_err:
+                raise ConfigEntryNotReady(
+                    f"Failed to fetch devices: {_describe_error(retry_err)}"
+                ) from retry_err
+        except BeurerApiClientError as err:
+            raise ConfigEntryNotReady(
+                f"Failed to fetch devices: {_describe_error(err)}"
+            ) from err
 
         # Initialize device state cache
         now = time.time()
         for d in devices:
-            # BeurerDevice is imported as a dataclass; keep a simple state snapshot
             self.device_states[d.id] = {
                 "id": d.id,
                 "name": d.name,
@@ -96,44 +118,136 @@ class BeurerDataUpdateCoordinator:
                 "last_seen": now,
             }
 
-        await self._async_connect_signalr(access_token)
+        if not await self._async_connect_signalr(access_token):
+            raise ConfigEntryNotReady(
+                "Unable to connect to the Beurer SignalR service"
+            )
 
         self._initialized = True
 
-    async def _async_connect_signalr(self, access_token: str | None) -> None:
+    async def _async_connect_signalr(self, access_token: str | None) -> bool:
         """Connect the SignalR client with the current access token."""
         if not access_token:
-            return
+            return False
 
         if self.signalr_client is not None:
             try:
                 await self.signalr_client.async_disconnect()
             except Exception as err:  # pragma: no cover - defensive
-                _LOGGER.debug("SignalR disconnect before reconnect failed: %s", err)
+                _LOGGER.debug(
+                    "SignalR disconnect before reconnect failed: %s",
+                    _describe_error(err),
+                )
             finally:
                 self.signalr_client = None
 
         try:
             from .signalr_client import BeurerSignalRClient
 
-            self.signalr_client = BeurerSignalRClient(
+            client = BeurerSignalRClient(
                 access_token=access_token,
                 on_state_callback=self._on_state_update,
                 on_disconnect_callback=self._on_disconnect,
+                on_connection_lost=self._handle_connection_lost,
             )
-            await self.signalr_client.async_connect()
+            self.signalr_client = client
+            await client.async_connect()
             _LOGGER.info("SignalR client connected successfully")
+            return True
         except Exception as err:
-            _LOGGER.warning("SignalR connection failed: %s", err)
+            # Never log the exception text itself: it may contain the
+            # WebSocket URL with the access token.
+            _LOGGER.warning(
+                "SignalR connection failed: %s", _describe_error(err)
+            )
             self.signalr_client = None
+            return False
+
+    def _handle_connection_lost(self) -> None:
+        """Schedule a reconnect after an unexpected SignalR disconnect."""
+        if self._stopping:
+            return
+        _LOGGER.warning("SignalR connection lost; scheduling reconnect")
+        self._schedule_reconnect()
+
+    def _schedule_reconnect(self) -> None:
+        """Start the reconnect loop if it is not already running."""
+        if self._stopping:
+            return
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            return
+        self._reconnect_task = self.hass.async_create_task(self._reconnect_loop())
+
+    async def _reconnect_loop(self) -> None:
+        """Reconnect to SignalR with exponential backoff and a fresh token."""
+        delay = RECONNECT_INITIAL_DELAY
+        try:
+            while not self._stopping:
+                await asyncio.sleep(delay)
+                if self._stopping:
+                    return
+
+                data = getattr(self.entry, "data", {}) or {}
+                refresh_token = data.get("refresh_token")
+                if not refresh_token:
+                    _LOGGER.warning(
+                        "No refresh token available; reauthentication required"
+                    )
+                    self._start_reauth()
+                    return
+
+                try:
+                    access_token = await self._refresh_and_persist_token(
+                        refresh_token
+                    )
+                except BeurerAuthError:
+                    _LOGGER.warning(
+                        "Refresh token rejected; reauthentication required"
+                    )
+                    self._start_reauth()
+                    return
+                except Exception as err:
+                    _LOGGER.debug(
+                        "Token refresh during reconnect failed: %s",
+                        _describe_error(err),
+                    )
+                    delay = min(delay * 2, RECONNECT_MAX_DELAY)
+                    continue
+
+                if await self._async_connect_signalr(access_token):
+                    _LOGGER.info("SignalR client reconnected")
+                    return
+
+                delay = min(delay * 2, RECONNECT_MAX_DELAY)
+        except asyncio.CancelledError:
+            raise
+
+    def _start_reauth(self) -> None:
+        """Start the reauthentication flow for this config entry."""
+        try:
+            self.entry.async_start_reauth(self.hass)
+        except Exception:  # pragma: no cover - defensive
+            _LOGGER.exception("Unable to start reauthentication flow")
 
     async def async_shutdown(self) -> None:
         """Cleanup resources and disconnect SignalR client."""
+        self._stopping = True
+
+        if self._reconnect_task is not None:
+            self._reconnect_task.cancel()
+            try:
+                await self._reconnect_task
+            except asyncio.CancelledError:
+                pass
+            self._reconnect_task = None
+
         if self.signalr_client is not None:
             try:
                 await self.signalr_client.async_disconnect()
             except Exception as err:
-                _LOGGER.debug("SignalR disconnect failed: %s", err)
+                _LOGGER.debug(
+                    "SignalR disconnect failed: %s", _describe_error(err)
+                )
             finally:
                 self.signalr_client = None
 
@@ -178,27 +292,37 @@ class BeurerDataUpdateCoordinator:
 
         # Try to refresh the token
         if refresh_token:
-            try:
-                return await self._refresh_and_persist_token(refresh_token)
-            except Exception as err:
-                _LOGGER.debug("Token refresh failed: %s", err)
+            return await self._async_refresh_access_token(refresh_token)
 
         _LOGGER.error(
-            "Unable to obtain valid access token for %s. "
+            "Unable to obtain valid access token. "
             "The refresh token may have expired. "
-            "Triggering reauthentication.",
-            email
+            "Triggering reauthentication."
         )
         raise ConfigEntryAuthFailed("Refresh token expired or invalid.")
+
+    async def _async_refresh_access_token(self, refresh_token: str) -> str:
+        """Refresh the access token, translating errors for setup."""
+        try:
+            return await self._refresh_and_persist_token(refresh_token)
+        except BeurerAuthError as err:
+            raise ConfigEntryAuthFailed(
+                "Refresh token expired or invalid."
+            ) from err
+        except BeurerApiClientError as err:
+            raise ConfigEntryNotReady(
+                f"Unable to refresh access token: {_describe_error(err)}"
+            ) from err
 
     async def _refresh_and_persist_token(self, refresh_token: str) -> str:
         """Refresh tokens and persist the result to the config entry."""
         auth_client = getattr(self.api_client, "_auth_client", None)
         if auth_client is None:
-            raise ConfigEntryAuthFailed("Authentication client is not available.")
+            raise BeurerAuthError("Authentication client is not available.")
 
-        new_tokens = await auth_client.refresh_token(refresh_token)
-        self._persist_tokens(new_tokens)
+        async with self._token_lock:
+            new_tokens = await auth_client.refresh_token(refresh_token)
+            self._persist_tokens(new_tokens)
         _LOGGER.debug("Token refreshed successfully")
         return new_tokens.access_token
 
@@ -214,56 +338,26 @@ class BeurerDataUpdateCoordinator:
 
         self.hass.config_entries.async_update_entry(self.entry, data=data)
 
-    async def async_refresh_token(self) -> None:
-        """Refresh access token in a thread-safe manner."""
-        async with self._token_lock:
-            data = getattr(self.entry, "data", {}) or {}
-            refresh_token = data.get("refresh_token")
-            if not refresh_token:
-                return
-
-            auth_client = getattr(self.api_client, "_auth_client", None)
-            if auth_client is None:
-                _LOGGER.debug("No auth client available; cannot refresh token")
-                return
-
-            try:
-                new_tokens = await auth_client.refresh_token(refresh_token)
-            except Exception as err:  # pragma: no cover
-                _LOGGER.debug("Token refresh failed: %s", err)
-                return
-
-            try:
-                self._persist_tokens(new_tokens)
-                await self._async_connect_signalr(new_tokens.access_token)
-            except Exception as err:  # pragma: no cover
-                _LOGGER.debug("Failed to persist refreshed tokens: %s", err)
-
     async def async_send_command(
         self, device_id: str, function: str, value: Any
     ) -> None:
-        """Send a command to a device via SignalR and handle token refresh on 401."""
-        if self.signalr_client is None:
-            _LOGGER.debug("No SignalR client; cannot send command for %s", device_id)
+        """Send a command to a device via SignalR."""
+        client = self.signalr_client
+        if client is None or not client.connected:
             raise HomeAssistantError("Not connected to device")
 
         try:
-            await self.signalr_client.async_send_command(device_id, function, value)
+            await client.async_send_command(device_id, function, value)
         except Exception as err:
-            msg = str(err)
-            if "401" in msg or "Unauthorized" in msg:
-                # Token might be expired; refresh and retry once
-                await self.async_refresh_token()
-                try:
-                    await self.signalr_client.async_send_command(
-                        device_id, function, value
-                    )
-                except Exception as retry_err:
-                    _LOGGER.error("Command failed after token refresh: %s", retry_err)
-                    raise retry_err
-            else:
-                _LOGGER.error("Failed to send command: %s", msg)
-                raise err
+            _LOGGER.error(
+                "Failed to send command for device %s: %s",
+                device_id,
+                _describe_error(err),
+            )
+            self._schedule_reconnect()
+            raise HomeAssistantError(
+                f"Failed to send command: {_describe_error(err)}"
+            ) from err
 
     async def async_register_entity(
         self, device_id: str, callback: Callable[[str, Dict[str, Any]], None]

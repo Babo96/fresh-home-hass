@@ -41,11 +41,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Create coordinator with API client
     coordinator = BeurerDataUpdateCoordinator(hass, entry, api_client)
 
+    # Setup coordinator (auth, device discovery, SignalR connection).
+    # Errors propagate to Home Assistant so it can retry (ConfigEntryNotReady)
+    # or start reauthentication (ConfigEntryAuthFailed).
+    try:
+        await coordinator.async_setup()
+    except Exception:
+        await coordinator.async_shutdown()
+        raise
+
     # Store coordinator
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
-
-    # Setup coordinator (auth, device discovery, SignalR connection)
-    await coordinator.async_setup()
 
     # Forward setup to all platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

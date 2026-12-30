@@ -18,7 +18,13 @@ _LOGGER = logging.getLogger(__name__)
 class BeurerApiClientError(Exception):
     """Exception to indicate a general API error."""
 
-    pass
+
+class BeurerAuthError(BeurerApiClientError):
+    """Exception to indicate rejected credentials or tokens."""
+
+
+class BeurerConnectionError(BeurerApiClientError):
+    """Exception to indicate a connection problem."""
 
 
 class BeurerAuthClient:
@@ -65,9 +71,14 @@ class BeurerAuthClient:
             async with session.post(url, data=data) as response:
                 if response.status != 200:
                     text = await response.text()
-                    raise BeurerApiClientError(
+                    message = (
                         f"Authentication failed: HTTP {response.status} - {text}"
                     )
+                    if response.status in (401, 403) or (
+                        response.status == 400 and "invalid_grant" in text.lower()
+                    ):
+                        raise BeurerAuthError(message)
+                    raise BeurerConnectionError(message)
 
                 json_data = await response.json()
 
@@ -82,7 +93,7 @@ class BeurerAuthClient:
                 )
 
         except aiohttp.ClientError as err:
-            raise BeurerApiClientError(f"Connection error: {err}") from err
+            raise BeurerConnectionError(f"Connection error: {err}") from err
 
     async def login(self, email: str, password: str) -> LoginResponse:
         """Authenticate with email and password.
@@ -255,14 +266,17 @@ class BeurerApiClient:
             ) as response:
                 if response.status != 200:
                     text = await response.text()
-                    raise BeurerApiClientError(
+                    message = (
                         f"API request failed: HTTP {response.status} - {text}"
                     )
+                    if response.status in (401, 403):
+                        raise BeurerAuthError(message)
+                    raise BeurerApiClientError(message)
 
                 return await response.json()
 
         except aiohttp.ClientError as err:
-            raise BeurerApiClientError(f"Connection error: {err}") from err
+            raise BeurerConnectionError(f"Connection error: {err}") from err
 
     async def get_devices(self, email: str, access_token: str) -> list[BeurerDevice]:
         """Get list of devices for a user.

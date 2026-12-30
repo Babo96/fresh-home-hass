@@ -102,7 +102,6 @@ Each connected air purifier creates the following entities in Home Assistant:
 | Entity | Type | Description |
 |--------|------|-------------|
 | Air Purifier | `fan` | Main control entity with on/off and speed |
-| Power | `switch` | Toggle device power |
 | Sleep Mode | `switch` | Enable/disable sleep mode |
 | UV Light | `switch` | Toggle UV-C sterilization |
 | Mode | `select` | Choose operating mode (Manual/Auto/Sleep/Turbo) |
